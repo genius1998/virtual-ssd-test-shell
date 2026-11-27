@@ -270,6 +270,8 @@ SSD_NAND=/dev/mtd0 make test-regression
 ```
 자세한 내용은 [docs/NANDSIM_FTL.md](docs/NANDSIM_FTL.md#5-vmnandsim에서-빌드와-실행).
 
+**nandsim 결과** (Ubuntu 22.04 VM, kernel 6.8, 256MiB nandsim, FTL 영역 8블록): v1 회귀 테스트 전부 통과 / `testapp3` 무작위 덮어쓰기 2000회 불일치 0, WAF 1.097, 지우기 횟수 11~12 / 배드 블록 3개(공장 2 + 지우기 실패 1) 주입 시에도 불일치 0, WAF 1.315. 자세한 표는 [docs/NANDSIM_FTL.md 6장](docs/NANDSIM_FTL.md#6-결과-지표-속도-제외-nandsim에는-타이밍-모델이-없음).
+
 아래 Windows 절차는 v1 기준이다. v2 코드도 SIM 백엔드(`nand.img`)로 Windows에서 빌드할 수 있다 (`gcc src\ssd.c src\ftl.c src\nand.c -o SSD_C.exe`).
 
 ### Windows (원래 개발 환경)
