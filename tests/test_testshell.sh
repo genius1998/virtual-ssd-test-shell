@@ -1,22 +1,13 @@
 #!/bin/sh
-# Test Shell(src/TestShell.c) 시나리오 검증 스크립트 (Linux / macOS용)
+# Test Shell(src/TestShell.c) 시나리오 검증 스크립트 (Linux)
 # 사용법: 저장소 최상위 폴더에서  sh tests/test_testshell.sh
 #
-# TestShell.c는 Windows 절대 경로와 "cd /d"를 쓰기 때문에 그대로는 Linux에서 돌지 않는다.
-# 원본은 수정하지 않고, 임시 폴더에 경로 4곳만 바꾼 사본을 만들어 빌드한 뒤
-# 표준 입력으로 명령을 넣어 출력과 기대값을 비교한다.
+# 표준 입력으로 명령을 넣어 출력과 기대값을 비교한다. 저장 매체가 nand.txt에서
+# FTL + NAND로 바뀐 뒤에도 같은 명령에 같은 출력이 나와야 한다(회귀 테스트).
+# nandsim에서:  SSD_NAND=/dev/mtd0 sh tests/test_testshell.sh
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
-
-gcc -Wall -o "$WORK/ssd" "$ROOT/src/ssd.c" || { echo "BUILD FAILED (ssd)"; exit 1; }
-sed -e "s|\"C:.*SSD_C.exe\"|\"$WORK/ssd\"|" \
-    -e "s|\"C:.*SSD_C\"|\"$WORK\"|" \
-    -e 's|cd /d |cd |' \
-    -e 's|"%s\\\\result.txt"|"%s/result.txt"|' \
-    "$ROOT/src/TestShell.c" > "$WORK/TestShell_linux.c"
-gcc -Wall -o "$WORK/TestShell" "$WORK/TestShell_linux.c" || { echo "BUILD FAILED (TestShell)"; exit 1; }
+. "$(dirname "$0")/common.sh"
+export SSD_BIN="$WORK/ssd" SSD_WORKDIR="$WORK"
 
 LONG254=$(printf '%254s' '' | tr ' ' 'a')   # 한 줄 254자: 버퍼에 들어감 → 없는 명령
 LONG255=$(printf '%255s' '' | tr ' ' 'a')   # 한 줄 255자: 버퍼 초과 → 길이 초과로 거부
@@ -40,6 +31,8 @@ hello
 write 3
 write 1 2 3 4
 help extra
+stats extra
+testapp3 x
 
 $LONG254
 $LONG255
@@ -68,10 +61,12 @@ INVALID COMMAND
 INVALID COMMAND
 INVALID COMMAND
 INVALID COMMAND
+INVALID COMMAND
+INVALID COMMAND
 0x12345678
 EX
 
-(cd "$WORK" && ./TestShell < input.txt) | sed 's/^\(>> \)*//' | grep -v '^$' > "$WORK/actual.txt"
+./TestShell < input.txt | sed 's/^\(>> \)*//' | grep -v '^$' > "$WORK/actual.txt"
 
 if diff "$WORK/expected.txt" "$WORK/actual.txt"; then
     echo "PASS  Test Shell 시나리오 $(wc -l < "$WORK/expected.txt" | tr -d ' ')줄 출력 일치"

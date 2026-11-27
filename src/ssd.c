@@ -1,18 +1,28 @@
-
+/*
+ * ssd.c - 가상 SSD 명령 처리 (호스트 인터페이스)
+ *
+ * 명령 형식은 이전과 같다.
+ *   ssd W [LBA] [VALUE]   쓰기
+ *   ssd R [LBA]           읽기 -> result.txt
+ * 추가 명령
+ *   ssd S                 FTL 통계 (WAF, 지우기 횟수 분포, 배드 블록)
+ *   ssd F                 FTL 영역 포맷 (지우기 횟수는 유지)
+ *
+ * 저장 매체는 nand.txt 대신 NAND 접근 계층(nand.c) 위의 FTL(ftl.c)이다.
+ *   SSD_NAND=/dev/mtd0     Linux nandsim (MTD 장치)
+ *   SSD_NAND=nand.img      NAND 시뮬레이터 이미지 (기본값, 없으면 생성)
+ */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 
-#define SSD_SIZE 100
+#include "ftl.h"
+
+#define SSD_SIZE FTL_LBA_COUNT
 #define VALUE_SIZE 11
 
-#define NAND_FILE "nand.txt"
 #define RESULT_FILE "result.txt"
-
-typedef struct {
-    char data[SSD_SIZE][VALUE_SIZE];
-} SSD;
 
 /* LBA 문자열 검증: 0 ~ 99 */
 int validLBA(const char *str)
@@ -56,106 +66,8 @@ int validValue(const char *value)
     return 1;
 }
 
-/* NAND 메모리 초기화 */
-void initSSD(SSD *ssd)
-{
-    int i;
-
-    for (i = 0; i < SSD_SIZE; i++)
-        strcpy(ssd->data[i], "0x00000000");
-}
-
-/* 기존 NAND 파일 불러오기 */
-int loadNAND(SSD *ssd)
-{
-    FILE *fp;
-    char value[64];
-    char extra[64];
-    int i;
-
-    fp = fopen(NAND_FILE, "r");
-
-    if (fp == NULL) {
-        /* 파일이 없으면 초기화된 빈 SSD로 사용 */
-        return 1;
-    }
-
-    for (i = 0; i < SSD_SIZE; i++) {
-        if (fscanf(fp, "%63s", value) != 1 ||
-            !validValue(value)) {
-            fclose(fp);
-            return 0;
-        }
-
-        strcpy(ssd->data[i], value);
-    }
-
-    /* 정확히 100개 데이터만 허용 */
-    if (fscanf(fp, "%63s", extra) == 1) {
-        fclose(fp);
-        return 0;
-    }
-
-    if (ferror(fp)) {
-        fclose(fp);
-        return 0;
-    }
-
-    fclose(fp);
-    return 1;
-}
-
-/* NAND 데이터 파일 저장 */
-int saveNAND(const SSD *ssd)
-{
-    FILE *fp;
-    int i;
-
-    fp = fopen(NAND_FILE ".tmp", "w");
-
-    if (fp == NULL)
-        return 0;
-
-    for (i = 0; i < SSD_SIZE; i++) {
-        if (fprintf(fp, "%s\n", ssd->data[i]) < 0) {
-            fclose(fp);
-            remove(NAND_FILE ".tmp");
-            return 0;
-        }
-    }
-
-    if (fclose(fp) != 0) {
-        remove(NAND_FILE ".tmp");
-        return 0;
-    }
-
-    /* Windows에서 기존 파일을 교체 */
-    if (remove(NAND_FILE) != 0) {
-        FILE *check = fopen(NAND_FILE, "r");
-
-        if (check != NULL) {
-            fclose(check);
-            remove(NAND_FILE ".tmp");
-            return 0;
-        }
-    }
-
-    if (rename(NAND_FILE ".tmp", NAND_FILE) != 0)
-        return 0;
-
-    return 1;
-}
-
-/* SSD Write */
-int writeSSD(SSD *ssd, int lba, const char *value)
-{
-    strcpy(ssd->data[lba], value);
-
-    return saveNAND(ssd);
-}
-
-/* SSD Read */
-int readSSD(const SSD *ssd, int lba)
+/* Read 결과를 result.txt에 기록 */
+int saveResult(const char *value)
 {
     FILE *fp;
 
@@ -164,7 +76,7 @@ int readSSD(const SSD *ssd, int lba)
     if (fp == NULL)
         return 0;
 
-    if (fprintf(fp, "%s\n", ssd->data[lba]) < 0) {
+    if (fprintf(fp, "%s\n", value) < 0) {
         fclose(fp);
         return 0;
     }
@@ -175,30 +87,46 @@ int readSSD(const SSD *ssd, int lba)
     return 1;
 }
 
+static const char *ftlError(int r)
+{
+    switch (r) {
+    case FTL_ERR_NOSPACE: return "NO FREE BLOCK";
+    case FTL_ERR_CORRUPT: return "DATA INTEGRITY ERROR (CRC)";
+    case FTL_ERR_CONFIG:  return "CONFIG ERROR";
+    default:              return "NAND IO ERROR";
+    }
+}
+
 int main(int argc, char *argv[])
 {
-    SSD ssd;
-    int lba;
+    ftl_config_t cfg;
+    ftl_t *ftl;
+    char value[VALUE_SIZE];
+    int lba = 0;
+    int r;
+    char cmd;
 
     /* 명령행 인자 검증 */
-    if (argc < 3 || argc > 4) {
+    if (argc < 2 || argc > 4 || strlen(argv[1]) != 1) {
         printf("INVALID COMMAND\n");
         return 1;
     }
+    cmd = argv[1][0];
 
-    if (!validLBA(argv[2])) {
-        printf("INVALID COMMAND\n");
-        return 1;
-    }
-
-    if (strcmp(argv[1], "W") == 0) {
-        if (argc != 4 || !validValue(argv[3])) {
+    if (cmd == 'W') {
+        if (argc != 4 || !validLBA(argv[2]) || !validValue(argv[3])) {
             printf("INVALID COMMAND\n");
             return 1;
         }
     }
-    else if (strcmp(argv[1], "R") == 0) {
-        if (argc != 3) {
+    else if (cmd == 'R') {
+        if (argc != 3 || !validLBA(argv[2])) {
+            printf("INVALID COMMAND\n");
+            return 1;
+        }
+    }
+    else if (cmd == 'S' || cmd == 'F') {
+        if (argc != 2) {
             printf("INVALID COMMAND\n");
             return 1;
         }
@@ -208,27 +136,40 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    lba = atoi(argv[2]);
+    if (cmd == 'W' || cmd == 'R')
+        lba = atoi(argv[2]);
 
-    initSSD(&ssd);
-
-    if (!loadNAND(&ssd)) {
-        fprintf(stderr, "NAND FILE ERROR\n");
+    ftl_config_from_env(&cfg);
+    r = ftl_mount(&ftl, &cfg);
+    if (r != FTL_OK) {
+        fprintf(stderr, "FTL MOUNT FAILED: %s\n", ftlError(r));
         return 1;
     }
 
-    if (strcmp(argv[1], "W") == 0) {
-        if (!writeSSD(&ssd, lba, argv[3])) {
-            fprintf(stderr, "SSD WRITE FAILED\n");
-            return 1;
-        }
+    r = FTL_OK;
+    if (cmd == 'W') {
+        r = ftl_write(ftl, (uint32_t)lba, argv[3]);
+        if (r != FTL_OK)
+            fprintf(stderr, "SSD WRITE FAILED: %s\n", ftlError(r));
     }
-    else {
-        if (!readSSD(&ssd, lba)) {
+    else if (cmd == 'R') {
+        r = ftl_read(ftl, (uint32_t)lba, value);
+        if (r != FTL_OK)
+            fprintf(stderr, "SSD READ FAILED: %s\n", ftlError(r));
+        else if (!saveResult(value)) {
             fprintf(stderr, "SSD READ FAILED\n");
-            return 1;
+            r = FTL_ERR_IO;
         }
     }
+    else if (cmd == 'S') {
+        ftl_print_stats(ftl, stdout);
+    }
+    else {
+        r = ftl_format(ftl);
+        if (r != FTL_OK)
+            fprintf(stderr, "FORMAT FAILED: %s\n", ftlError(r));
+    }
 
-    return 0;
+    ftl_unmount(ftl);
+    return r == FTL_OK ? 0 : 1;
 }

@@ -7,13 +7,35 @@
 #define SSD_SIZE 100
 #define INPUT_SIZE 256
 
-/* SSD 실행파일 경로 */
-#define SSD_PATH \
+/*
+ * SSD 실행파일 경로와 작업 폴더 (result.txt, nand.img가 생기는 곳)
+ * 환경 변수 SSD_BIN, SSD_WORKDIR로 바꿀 수 있다.
+ */
+#ifdef _WIN32
+#define DEFAULT_SSD_PATH \
 "C:\\Users\\SSAFY\\eclipse-workspace\\SSD_C\\Debug\\SSD_C.exe"
-
-/* NAND 및 result.txt가 있는 폴더 */
-#define SSD_DIR \
+#define DEFAULT_SSD_DIR \
 "C:\\Users\\SSAFY\\eclipse-workspace\\SSD_C"
+#define CD_CMD "cd /d"
+#define PATH_SEP "\\"
+#else
+#define DEFAULT_SSD_PATH "./ssd"
+#define DEFAULT_SSD_DIR "."
+#define CD_CMD "cd"
+#define PATH_SEP "/"
+#endif
+
+static const char *ssdPath(void)
+{
+    const char *p = getenv("SSD_BIN");
+    return (p && *p) ? p : DEFAULT_SSD_PATH;
+}
+
+static const char *ssdDir(void)
+{
+    const char *p = getenv("SSD_WORKDIR");
+    return (p && *p) ? p : DEFAULT_SSD_DIR;
+}
 
 /* LBA 검증 */
 int validLBA(const char *str)
@@ -65,8 +87,8 @@ int runSSD(const char *args)
     int n = snprintf(
         command,
         sizeof(command),
-        "cd /d \"%s\" && \"%s\" %s",
-        SSD_DIR, SSD_PATH, args
+        CD_CMD " \"%s\" && \"%s\" %s",
+        ssdDir(), ssdPath(), args
     );
 
     if (n < 0 || n >= (int)sizeof(command))
@@ -99,7 +121,7 @@ int readSSD(int lba, char *result)
         return 0;
 
     snprintf(path, sizeof(path),
-             "%s\\result.txt", SSD_DIR);
+             "%s" PATH_SEP "result.txt", ssdDir());
 
     fp = fopen(path, "r");
 
@@ -206,6 +228,66 @@ int testApp2(void)
     return 1;
 }
 
+/* TestApp3: 에이징(무작위 덮어쓰기) 무결성 검증
+ * - 80%는 LBA 0~9(핫), 20%는 LBA 0~99 전체에 무작위로 쓴다
+ * - 기대값(shadow)과 주기적으로 전체 비교: GC, 웨어 레벨링,
+ *   배드 블록 재매핑이 일어나도 마지막에 쓴 값이 읽혀야 한다 */
+#define TESTAPP3_WRITES 2000
+#define TESTAPP3_CHECK_EVERY 500
+
+static int verifyAll(char shadow[][11])
+{
+    int lba;
+    char result[11];
+
+    for (lba = 0; lba < SSD_SIZE; lba++) {
+        if (!readSSD(lba, result))
+            return 0;
+
+        if (strcmp(result, shadow[lba]) != 0) {
+            printf("Mismatch at LBA %d (expected %s, actual %s)\n",
+                   lba, shadow[lba], result);
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+int testApp3(void)
+{
+    static char shadow[SSD_SIZE][11];
+    unsigned long state = 20261127UL;
+    int i;
+    int lba;
+
+    /* 현재 내용을 기대값의 시작점으로 사용 */
+    for (lba = 0; lba < SSD_SIZE; lba++) {
+        if (!readSSD(lba, shadow[lba]))
+            return 0;
+    }
+
+    for (i = 1; i <= TESTAPP3_WRITES; i++) {
+        /* 재현 가능한 의사 난수 (LCG) */
+        state = state * 1103515245UL + 12345UL;
+        if ((state >> 16) % 10 < 8)
+            lba = (int)((state >> 8) % 10);
+        else
+            lba = (int)((state >> 8) % SSD_SIZE);
+
+        snprintf(shadow[lba], sizeof(shadow[lba]), "0x%08lX",
+                 (unsigned long)((state ^ (unsigned long)i * 2654435761UL) & 0xFFFFFFFFUL));
+
+        if (!writeSSD(lba, shadow[lba]))
+            return 0;
+
+        if (i % TESTAPP3_CHECK_EVERY == 0 && !verifyAll(shadow))
+            return 0;
+    }
+
+    return 1;
+}
+
 /* 도움말 */
 void printHelp(void)
 {
@@ -216,6 +298,8 @@ void printHelp(void)
     printf("fullread\n");
     printf("testapp1\n");
     printf("testapp2\n");
+    printf("testapp3   (random overwrite aging test)\n");
+    printf("stats      (FTL: WAF, erase count, bad blocks)\n");
     printf("help\n");
     printf("exit\n");
 }
@@ -352,6 +436,34 @@ int main(void)
                 printf("TestApp2: PASS\n");
             else
                 printf("TestApp2: FAIL\n");
+        }
+
+        /* testapp3 */
+        else if (strcmp(args[0], "testapp3") == 0) {
+            if (count != 1) {
+                printf("INVALID COMMAND\n");
+                continue;
+            }
+
+            printf("TestApp3 Running...\n");
+
+            if (testApp3())
+                printf("TestApp3: PASS\n");
+            else
+                printf("TestApp3: FAIL\n");
+        }
+
+        /* stats */
+        else if (strcmp(args[0], "stats") == 0) {
+            if (count != 1) {
+                printf("INVALID COMMAND\n");
+                continue;
+            }
+
+            fflush(stdout);
+
+            if (!runSSD("S"))
+                printf("SSD STATS FAILED\n");
         }
 
         /* help */

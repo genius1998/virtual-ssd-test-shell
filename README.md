@@ -5,14 +5,15 @@
 - 가상 SSD(`src/ssd.c`): 실행할 때마다 명령 하나(`W` 쓰기 / `R` 읽기)를 처리하는 독립 프로그램. LBA 0~99에 32비트 값 하나씩 저장한다.
 - Test Shell(`src/TestShell.c`): 사용자 명령을 받아 `system()`으로 가상 SSD를 실행하고, 종료 코드와 `result.txt`로 결과를 받는다. 전체 쓰기/읽기와 자동 검증 시나리오(`testapp1`, `testapp2`)를 내장했다.
 - 입력은 Test Shell과 가상 SSD 양쪽에서 각각 검증하고, 저장은 임시 파일에 먼저 쓴 뒤 교체한다.
-- 실제 NAND 동작이나 FTL(주소 매핑, 가비지 컬렉션 등)은 구현하지 않았다. 범위는 [구현 범위](#구현-범위)에 정리했다.
+- **v2 (2026.11)**: 저장 매체를 `nand.txt`에서 Linux `nandsim`(`/dev/mtd0`)으로 바꾸고, NAND 접근 계층(MTD ioctl)과 페이지 매핑 FTL(L2P, GC, 웨어 레벨링, 배드 블록 재매핑, CRC)을 추가했다. Test Shell 명령과 출력은 그대로라 v1 테스트가 회귀 테스트로 쓰인다. 설계와 실행 방법은 [docs/NANDSIM_FTL.md](docs/NANDSIM_FTL.md)에 정리했다.
+- 아래 1~6장은 v1(파일 기반) 기준 설명이다. 범위는 [구현 범위](#구현-범위)에 정리했다.
 
 | 항목 | 내용 |
 |---|---|
 | 과정 | SSAFY 16기 임베디드 트랙, 임베디드 C언어 |
 | 인원 | 1명|
-| 사용 기술 | C, 문자열 파싱과 입력 검증, 셸 스크립트 테스트 |
-| 개발 환경 | Windows, Eclipse CDT |
+| 사용 기술 | C, 문자열 파싱과 입력 검증, 셸 스크립트 테스트 / v2: Linux MTD(nandsim), ioctl, FTL |
+| 개발 환경 | Windows, Eclipse CDT / v2: Ubuntu 22.04 VM (kernel 6.8), gcc, make |
 
 ---
 
@@ -35,14 +36,17 @@ SSD에서 호스트(PC)는 "LBA 3번에 이 값을 써라", "LBA 3번을 읽어�
 
 ### 구현 범위
 
-| 구현한 것 | 구현하지 않은 것 |
-|---|---|
-| 파일 기반 LBA 저장 (`nand.txt`, LBA 0~99) | NAND 페이지 쓰기, 블록 지우기 |
-| `W` / `R` 명령 처리와 종료 코드 | FTL의 논리-물리 주소 매핑 |
-| Test Shell의 명령 입력, 파싱, 외부 프로세스 실행 | 가비지 컬렉션, 웨어 레벨링 |
-| Test Shell과 가상 SSD 양쪽의 입력 검증 | ECC 등 오류 정정 |
-| 임시 파일을 거치는 저장, NAND 파일 형식 검사 | 실제 SSD 하드웨어 제어, 전원 차단 복구 |
-| 자동 검증 시나리오 `testapp1`, `testapp2` | |
+| | v1 (파일 기반) | v2 (nandsim + FTL) |
+|---|---|---|
+| 저장 매체 | `nand.txt` 100줄 | `/dev/mtd0` 페이지 프로그램 / 블록 지우기 (`MEMERASE`, `pread`/`pwrite`) |
+| 주소 매핑 | 줄 번호 = LBA | 페이지 매핑 L2P, 무효 페이지 추적 |
+| 공간 회수 | 파일 전체 재기록 | Greedy GC |
+| 웨어 레벨링 | 없음 | 동적(EC 낮은 블록 우선) + 정적(임계값 초과 시 콜드 블록 이동) |
+| 배드 블록 | 없음 | 공장 배드 스킵(`MEMGETBADBLOCK`), 지우기/프로그램 실패 시 재매핑 + `MEMSETBADBLOCK` |
+| 무결성 | 파일 형식 검사 | 메타데이터 CRC + 데이터 CRC |
+| 테스트 | `testapp1`, `testapp2` | + `testapp3`(핫/콜드 무작위 덮어쓰기), `stats`(WAF, EC 분포), 고장 주입 테스트 |
+
+구현하지 않은 것: 실제 SSD 하드웨어 제어, 읽기 방해·데이터 보존 관리, 매핑 테이블 체크포인트, 성능 측정(nandsim에는 타이밍 모델이 없다).
 
 실제 SSD에서 LBA 하나는 보통 512바이트나 4KiB 섹터를 가리킨다. 이 프로젝트에서는 LBA 하나에 32비트 값 하나(`0x` + 16진수 8자리 텍스트)만 저장하도록 단순화했다.
 
@@ -255,6 +259,19 @@ sh tests/test_testshell.sh   # Test Shell 시나리오 검증 (Linux, macOS)
 
 ## 빌드와 실행
 
+### Linux + nandsim (v2)
+```sh
+make                                   # build/ssd, build/TestShell
+make test                              # 회귀 + FTL 테스트 (NAND 시뮬레이터 이미지)
+export SSD_NAND=/dev/mtd0              # nandsim 사용 (sudo chmod a+rw /dev/mtd0)
+./build/ssd F && ./build/ssd W 3 0xAAAABBBB && ./build/ssd R 3 && cat result.txt
+./build/ssd S                          # WAF, 지우기 횟수 분포, 배드 블록
+SSD_NAND=/dev/mtd0 make test-regression
+```
+자세한 내용은 [docs/NANDSIM_FTL.md](docs/NANDSIM_FTL.md#5-vmnandsim에서-빌드와-실행).
+
+아래 Windows 절차는 v1 기준이다. v2 코드도 SIM 백엔드(`nand.img`)로 Windows에서 빌드할 수 있다 (`gcc src\ssd.c src\ftl.c src\nand.c -o SSD_C.exe`).
+
 ### Windows (원래 개발 환경)
 `src/TestShell.c`는 가상 SSD 실행 파일과 작업 폴더를 절대 경로로 고정해 두었다.
 
@@ -313,4 +330,4 @@ sh tests/test_testshell.sh
 - `.tmp` 파일이 남아 있으면 복구하거나 경고하도록 `loadNAND()` 보강, Linux에서는 `rename()`의 원자적 교체 활용
 - 검증 함수를 공통 헤더로 분리
 - 시나리오에 범위 밖 LBA 불변 확인, 무작위 패턴 쓰기/읽기 추가
-- 장기적으로 Linux `nandsim` 위에서 페이지 쓰기·블록 지우기 규칙을 지키는 간단한 FTL로 확장
+- ~~장기적으로 Linux `nandsim` 위에서 페이지 쓰기·블록 지우기 규칙을 지키는 간단한 FTL로 확장~~ → v2에서 진행 ([docs/NANDSIM_FTL.md](docs/NANDSIM_FTL.md))
